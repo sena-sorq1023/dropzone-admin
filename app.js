@@ -833,6 +833,17 @@ async function viewStage(stageId) {
 
     <h2>選手成績</h2>
     ${maps.length ? '' : '<p class="small muted">ステージ情報で「マップ」を入れると、マップ別の成績も入力できます。</p>'}
+    <details class="card imp" id="pimp">
+      <summary><b>LUMINAのCSVや表から取り込む</b><span class="small muted">　まだ登録していない選手もまとめて追加できます</span></summary>
+      <ol class="small imp-steps">
+        <li>LUMINAの入力CSV（選手ごとに kill数 が並んだもの）をテキストで開いて全部コピーするか、「選手・チーム・マッチ・キル・最多」の表をコピーします。</li>
+        <li>下の枠に貼り付けて「読み込む」。登録済みの選手には自動で紐付きます。</li>
+        <li>内容を確認して保存。未登録の選手はこのとき一緒に登録されます。</li>
+      </ol>
+      <textarea id="pimptext" class="md" style="min-height:160px" placeholder="ここに貼り付け" aria-label="取り込む選手成績"></textarea>
+      <div class="row" style="margin-top:10px"><button type="button" class="btn" id="pimpread">読み込む</button><span class="small muted" id="pimpmsg"></span></div>
+      <div id="pimpres"></div>
+    </details>
     <form id="pf" class="card ge">
       <div class="tbl-wrap" style="border:0"><table><thead><tr><th>選手</th><th>チーム</th><th class="num">マッチ</th><th class="num">キル</th><th class="num">最多</th>${maps.map((m) => `<th colspan="2">${esc(m)}<br><span class="small">試合 / キル</span></th>`).join('')}<th></th></tr></thead>
       <tbody>${stats.map(pRow).join('')}</tbody></table></div>
@@ -855,6 +866,57 @@ async function viewStage(stageId) {
     }
   });
   gridClick(sf, sRow); gridClick(pf, pRow);
+
+  /* --- 選手成績の取り込み --- */
+  document.getElementById('pimpread').onclick = () => {
+    const raw = document.getElementById('pimptext').value;
+    const res = document.getElementById('pimpres'), msg = document.getElementById('pimpmsg');
+    res.innerHTML = ''; msg.textContent = '';
+    const parsed = Imp.parsePlayerStats(raw);
+    if (!parsed) { msg.textContent = '読み取れませんでした。LUMINAのCSVか、「選手」「キル」の列がある表を貼ってください。'; return; }
+    const rows = Imp.matchTeams(Imp.matchPlayers(parsed.rows, players).map((r) => ({ ...r, _team: r.team, team: r.team })), teams)
+      .map((r) => ({ ...r, team_name_in: r._team }));
+    msg.textContent = `${parsed.kind === 'lumina' ? 'LUMINAのCSV' : '表'}として${rows.length}人分を読み込みました`;
+    const draw = () => {
+      const skip0 = res.querySelector('#pimp0')?.checked ?? true;
+      const addNew = res.querySelector('#pimpnew')?.checked ?? true;
+      const use = rows.filter((r) => !(skip0 && !r.matches));
+      const nNew = use.filter((r) => !r.player_id).length;
+      res.innerHTML = `
+        <div class="row" style="margin:14px 0 8px;gap:18px">
+          <label class="chk small"><input type="checkbox" id="pimp0"${skip0 ? ' checked' : ''}> 出場0試合の選手は入れない</label>
+          <label class="chk small"><input type="checkbox" id="pimpnew"${addNew ? ' checked' : ''}> 未登録の選手を新しく登録する（${nNew}人）</label>
+        </div>
+        <p class="small">${use.length}人／登録済みの選手：<b>${use.length - nNew}</b>${nNew ? `　<span style="color:var(--warn)">未登録：${nNew}</span>` : ''}</p>
+        <div class="tbl-wrap"><table><thead><tr><th>取り込んだ名前</th><th>選手</th><th>チーム</th><th class="num">マッチ</th><th class="num">キル</th><th class="num">最多</th></tr></thead><tbody>
+        ${use.map((r) => `<tr><td>${esc(r.player)}</td><td>${r.player_id ? esc(r.player_label) : (addNew ? `<span class="pill pending">新規登録：${esc(Imp.bareName(r.player))}</span>` : '<span class="pill">入れない</span>')}</td><td>${r.team_id ? esc(r.team_label) : `<span class="small muted">${esc(r.team_name_in || '')}（未登録）</span>`}</td><td class="num">${r.matches}</td><td class="num"><b>${r.kills}</b></td><td class="num">${r.max_kills ?? ''}</td></tr>`).join('')}
+        </tbody></table></div>
+        <div class="actions"><button type="button" class="btn acc" id="pimpsave">${isAdmin() ? 'この内容で選手成績を保存して公開' : 'この内容で承認リクエストを送る'}</button><span class="small muted">同じ選手の成績がすでにあれば上書きします。</span></div>`;
+      res.querySelector('#pimp0').onchange = draw;
+      res.querySelector('#pimpnew').onchange = draw;
+      res.querySelector('#pimpsave').onclick = async (e) => {
+        const items = [];
+        const taken = new Set(players.map((p) => p.slug));
+        for (const r of use) {
+          let pid = r.player_id;
+          if (!pid) {
+            if (!addNew) continue;
+            pid = crypto.randomUUID();
+            const ign = Imp.bareName(r.player);
+            items.push({ entity: 'players', action: 'create', payload: { id: pid, slug: Imp.playerSlug(ign, taken), ign, full_ign: r.player !== ign ? r.player : null, team_id: r.team_id || null } });
+          }
+          const d = { player_id: pid, team_id: r.team_id || null, matches: r.matches, kills: r.kills, max_kills: r.max_kills };
+          const ex = stats.find((x) => x.player_id === pid);
+          if (ex) items.push({ entity: 'player_stats', action: 'update', entity_id: ex.id, payload: d });
+          else items.push({ entity: 'player_stats', action: 'create', payload: { ...d, stage_id: stageId, id: crypto.randomUUID() } });
+        }
+        if (!items.length) { toast('入れる行がありません', true); return; }
+        e.target.disabled = true;
+        await submit('batch', 'batch', stageId, { items }, `選手成績（取り込み）：${tour.short_name || tour.name} ${stage.name}（${use.length}人）`, null, `#/stage/${stageId}`).catch(() => { e.target.disabled = false; });
+      };
+    };
+    draw();
+  };
 
   /* --- 取り込み --- */
   const imp = { kind: null, blocks: [], table: null, cols: [], pp: [] };

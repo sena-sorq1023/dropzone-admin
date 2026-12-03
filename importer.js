@@ -311,3 +311,63 @@ export function liquipediaRawUrl(u) {
     return url.toString();
   } catch { return null; }
 }
+
+/* ---------- 選手成績の取り込み ---------- */
+// LUMINAの入力CSV（番号,チーム名,選手名,kill数,R1..R10,DAYtotal）か、選手ごとの表（選手・チーム・マッチ・キル・最多）を読む
+export function parsePlayerStats(raw) {
+  const text = String(raw || '').replace(/\r/g, '').replace(/^﻿/, '');
+  const lines = text.split('\n').filter((l) => l.trim());
+  const split = (l) => (l.includes('\t') ? l.split('\t') : l.split(',')).map((c) => c.trim());
+  // LUMINA形式
+  if (lines.some((l) => /(^|[,\t])kill数([,\t]|$)/.test(l))) {
+    const head = split(lines.find((l) => /(^|[,\t])R1([,\t]|$)/.test(l)) || '');
+    const rIdx = head.map((h, i) => (/^R\d+$/.test(h) ? i : -1)).filter((i) => i >= 0);
+    const out = [];
+    for (const l of lines) {
+      const c = split(l);
+      if (c[3] !== 'kill数' || !c[2]) continue;
+      const cols = rIdx.length ? rIdx : c.slice(4, -1).map((_, i) => i + 4);
+      const vals = cols.map((i) => c[i]).filter((v) => v !== undefined && v !== '').map(Number);
+      out.push({ player: c[2], team: c[1], matches: vals.length, kills: vals.reduce((a, b) => a + b, 0), max_kills: vals.length ? Math.max(...vals) : null });
+    }
+    return out.length ? { kind: 'lumina', rows: out } : null;
+  }
+  // 普通の表
+  const cells = lines.map(split);
+  if (cells.length < 2) return null;
+  const h = cells[0].map((s) => s.toLowerCase());
+  const find = (re) => h.findIndex((s) => re.test(s));
+  const ix = { player: find(/選手|player|ign|^name$|名前/), team: find(/チーム|team/), matches: find(/マッチ|試合|match|^mp$/), kills: find(/キル|kill|elim/), max: find(/最多|max|best/) };
+  if (ix.player < 0 || ix.kills < 0) return null;
+  const out = cells.slice(1).filter((c) => c[ix.player]).map((c) => ({
+    player: c[ix.player], team: ix.team >= 0 ? c[ix.team] || '' : '',
+    matches: ix.matches >= 0 ? toNum(c[ix.matches]) : 0, kills: toNum(c[ix.kills]),
+    max_kills: ix.max >= 0 && c[ix.max] !== '' ? toNum(c[ix.max]) : null,
+  }));
+  return out.length ? { kind: 'table', rows: out } : null;
+}
+
+const normPlayer = (s) => String(s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+// 「NZ・HARUKU」→「HARUKU」のように、チームタグを外した名前
+export const bareName = (s) => { const parts = String(s || '').split(/[・･ـ_|]/); return (parts.length > 1 ? parts.slice(1).join('') : parts[0]).trim(); };
+
+export function matchPlayers(rows, players) {
+  const full = new Map(), bare = new Map();
+  for (const p of players) {
+    for (const k of [p.full_ign, p.ign]) { const n = normPlayer(k); if (n && !full.has(n)) full.set(n, p); }
+    const b = normPlayer(p.ign); if (b && !bare.has(b)) bare.set(b, p);
+  }
+  return rows.map((r) => {
+    const p = full.get(normPlayer(r.player)) || bare.get(normPlayer(bareName(r.player)));
+    return { ...r, player_id: p ? p.id : null, player_label: p ? (p.full_ign || p.ign) : null };
+  });
+}
+
+export function playerSlug(name, taken) {
+  let base = String(name || '').normalize('NFKC').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (base.length < 2) base = 'player-' + Math.random().toString(36).slice(2, 8);
+  let s = base, i = 2;
+  while (taken.has(s)) s = `${base}-${i++}`;
+  taken.add(s);
+  return s;
+}
